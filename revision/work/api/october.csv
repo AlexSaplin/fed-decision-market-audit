@@ -1,0 +1,7 @@
+bucket,bid_present,n,mid,last,distinct,mid_only,last_only
+cut25,False,45,45,0,45,45,0
+cut25,True,94,94,0,94,94,0
+cut50p,False,144,144,0,144,144,0
+hike25,True,132,130,5,127,126,1
+hike50p,True,143,143,0,143,143,0
+hold,True,138,130,2,135,129,1
