@@ -1,0 +1,60 @@
+                 bid   ask
+venue bucket              
+h     any_cut   9328  9328
+      any_hike  9328  9328
+      hold      9328  9328
+k     cut25        0  9358
+      cut50p       0  9358
+      hike25    9358  9358
+      hike50p      0  9358
+      hold      9358  9358
+p     cut25     6319  9359
+      cut50p       0  9359
+      hike25    9359  9359
+      hike50p   9359  9359
+      hold      9359  9359
+venue      
+h      0.00       284.0
+       0.01       327.0
+       0.50       634.0
+       0.95       894.0
+       1.00      5996.0
+k      0.00         NaN
+       0.01         NaN
+       0.50         NaN
+       0.95         NaN
+       1.00         NaN
+p      0.00        43.0
+       0.01        77.0
+       0.50      9351.0
+       0.95     45357.2
+       1.00    110492.0
+Name: lag, dtype: float64
+negative lag Series([], dtype: int64)
+hold 6653
+bid 6652
+medians [92.    93.    94.262]
+absolute median gaps [np.float64(1.0), np.float64(1.4519999999999982), np.float64(0.5829999999999984)]
+dispersion [1.452 2.583]
+ask 6652
+medians [93.    94.    94.263]
+absolute median gaps [np.float64(1.0), np.float64(0.8079999999999927), np.float64(0.4519999999999982)]
+dispersion [1.   4.99]
+any_cut 6653
+bid 0
+ask 6650
+medians [2.    0.3   0.597]
+absolute median gaps [np.float64(1.7), np.float64(1.403), np.float64(0.29)]
+dispersion [1.7 1.8]
+any_hike 6652
+bid 0
+ask 6648
+medians [8.  6.4 7.5]
+absolute median gaps [np.float64(1.5999999999999988), np.float64(0.8999999999999999), np.float64(0.8979999999999997)]
+dispersion [1.7 3.1]
+same ticks with nine asks (6646, 9)
+joint 6646
+hold [93.    94.    94.263] [1.   4.99]
+any_cut [2.    0.3   0.597] [1.7 1.8]
+any_hike [8.  6.4 7.5] [1.7 3.1]
+PM/K request-start separation at joint ticks (ms) [ 1.  3. 17.]

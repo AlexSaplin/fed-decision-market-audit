@@ -1,0 +1,19 @@
+venue        bucket  
+hyperliquid  any_cut     9306
+             any_hike    9306
+             hold        9306
+kalshi       hike25      9358
+             hold        9358
+polymarket   cut25       6318
+             hike25      9359
+             hike50p     9355
+             hold        9359
+dtype: int64
+hold 6652
+k [0.9535 3.2455] 2077 4.999000000000009
+p [0.4385 2.2455] 105 3.999000000000008
+kp [1. 2.] 61
+any_cut 0
+p [nan nan] 0 nan
+any_hike 6649
+p [1.    2.279] 15 1.5000000000000007

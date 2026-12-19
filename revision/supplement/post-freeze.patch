@@ -1,0 +1,691 @@
+--- a/prospective.py
++++ b/prospective.py
+@@ -1,236 +1,396 @@
+-"""Prospective test of the 28 Oct 2026 meeting from the collector's order books (PREREG Amendment 2, P2/P3).
++"""Prospective test of the 28 Oct 2026 meeting from the collector's order books: PREREG Amendment 2, P2 and P3.
+ 
+ Modes:
+-  quality  coverage of the books for the meeting's buckets: counts only, no prices or margins
++  quality  availability of the books per bucket and exclusion reason: counts only, no prices or margins
+   dryrun   run the P2 code on another meeting's books and print only invariant checks, never margins
+-  final    P2 (and P3 once the P1 fills exist) for the registered meeting; refuses to run before the statement
++  final    P2 and P3 for the registered meeting; refuses to run before the statement
+ Run from this folder: uv run --no-project --with pandas --with numpy python3 prospective.py quality
+ Books are read from research/collector/data (pull them with the rsync line in research/collector/README.md).
++Carry needs build_prospective/settlement.json ({bucket: settlement-proxy unix seconds}) and an EFFR series
++(day_ts, rate in percent) covering the window; without them net margins are NA, never zero-carry.
+ """
+ import argparse
+ import datetime as dt
+ import gzip
+ import json
++import math
+ import sys
+ import time
++from decimal import Decimal, InvalidOperation
+ from pathlib import Path
+ 
+ import numpy as np
+ import pandas as pd
+ 
+-from fees import kalshi_fee
+-
+ HERE = Path(__file__).resolve().parent
+ BUILD = HERE / "build"
++OUT = HERE / "build_prospective"
+ COLL = HERE.parents[1] / "collector"
+ DATA = COLL / "data"
+ EPS = 1e-12
+ THETA = .01
+-# Registered buckets that are single legs on both venues; the registered hike bucket (25+) spans two markets.
+-BUCKETS = {"hold": "hold", "cut25": "cut25", "cut50": "cut50p"}
+-MEETINGS = {"2026-10-28": {"statement": "2026-10-28T18:00:00Z"}, "2026-12-09": {"statement": "2026-12-09T19:00:00Z"}}
+-FEE_CASES = [(c, pm) for c in (100, 1) for pm in (0, 1)]
++ALPHAS = (0.0, 0.05)                      # Polymarket fee coefficient
++CS = (1, 100)                             # Kalshi order sizes for top-price margins
++ENVELOPE_S, ENVELOPE_SENS = 5, (1, 15)
++PM_LAG = (-1, 60)
++# Collector outcome -> analysis bucket. P1 (replication) uses the first three; P2 uses all five.
++BUCKETS = {"hold": "hold", "cut25": "cut25", "cut50": "cut50p", "hike25": "hike25", "hike50": "hike50p"}
++P1_BUCKETS = ("hold", "cut25", "cut50p")
++MEETINGS = {"2026-10-28": {"statement": "2026-10-28T18:00:00Z", "fast_from": "2026-10-28T16:00:00Z"},
++            "2026-12-09": {"statement": "2026-12-09T19:00:00Z", "fast_from": "2026-12-09T17:00:00Z"}}
+ 
+ 
+ def utc(s):
+     return pd.Timestamp(s).timestamp()
+ 
+ 
+-# ----------------------------------------------------------------------------- books
++def kalshi_fee(q, p):
++    """Stipulated Kalshi fee in dollars for q contracts at price p (Amendment 2)."""
++    return math.ceil(100 * (0.07 * q * p * (1 - p)) - EPS) / 100
++
++
++# ----------------------------------------------------------------------------- book parsing
++class BadBook(ValueError):
++    pass
++
++
++def side(levels, price_key=None, size_key=None):
++    """Aggregate one side: native decimals, zero sizes dropped, equal prices summed. Returns {Decimal price: Decimal qty}."""
++    agg = {}
++    for lv in levels or []:
++        try:
++            p, q = (Decimal(str(lv[price_key])), Decimal(str(lv[size_key]))) if price_key else (Decimal(str(lv[0])), Decimal(str(lv[1])))
++        except (InvalidOperation, KeyError, IndexError, TypeError):
++            raise BadBook("malformed level")
++        if not (p.is_finite() and q.is_finite()) or q < 0:
++            raise BadBook("non-finite or negative")
++        if q == 0:
++            continue
++        if not 0 < p < 1:
++            raise BadBook("price outside (0,1)")
++        agg[p] = agg.get(p, Decimal(0)) + q
++    return agg
++
++
++def kalshi_book(book):
++    """YES bids (best first) and YES asks implied by NO bids (best first), as (price, qty) floats."""
++    ob = book.get("orderbook_fp")
++    if ob is None:
++        raise BadBook("no orderbook_fp")
++    yes, no = side(ob.get("yes_dollars")), side(ob.get("no_dollars"))
++    bids = sorted(((float(p), float(q)) for p, q in yes.items()), key=lambda x: -x[0])
++    asks = sorted(((float(1 - p), float(q)) for p, q in no.items()), key=lambda x: x[0])
++    return bids, asks
++
++
++def pm_book(book):
++    bids = sorted(((float(p), float(q)) for p, q in side(book.get("bids"), "price", "size").items()), key=lambda x: -x[0])
++    asks = sorted(((float(p), float(q)) for p, q in side(book.get("asks"), "price", "size").items()), key=lambda x: x[0])
++    return bids, asks
++
++
++def classify(bids, asks):
++    if not bids and not asks:
++        return "empty"
++    if not bids or not asks:
++        return "one_sided"
++    b, a = bids[0][0], asks[0][0]
++    if b == a:
++        return "locked"
++    if b > a:
++        return "crossed"
++    return "valid" if 0 < b < a < 1 else "invalid"
++
++
++# ----------------------------------------------------------------------------- loading and pairing
+ def claim_keys(meeting):
+     c = pd.read_csv(COLL / "matched_claims.csv", dtype=str)
+     c = c[c.claim_id.str.startswith(f"FED|{meeting}|") & c.outcome.isin(BUCKETS) & c.venue.isin(["kalshi", "polymarket"])]
+     return {(r.venue, r.book_keys): BUCKETS[r.outcome] for r in c.itertuples()}
+ 
+ 
+-def kalshi_levels(book):
+-    """YES bids and YES asks (from NO bids) as (price, contracts), best first."""
+-    ob = book.get("orderbook_fp") or {}
+-    bids = sorted(((float(p), float(q)) for p, q in ob.get("yes_dollars") or []), key=lambda x: -x[0])
+-    asks = sorted(((round(1 - float(p), 10), float(q)) for p, q in ob.get("no_dollars") or []), key=lambda x: x[0])
+-    return bids, asks
+-
+-
+-def pm_levels(book):
+-    bids = sorted(((float(x["price"]), float(x["size"])) for x in book.get("bids") or []), key=lambda x: -x[0])
+-    asks = sorted(((float(x["price"]), float(x["size"])) for x in book.get("asks") or []), key=lambda x: x[0])
+-    return bids, asks
+-
+-
+-def load_books(meeting, start, end):
++def scheduled_cadence(meeting, cyc):
++    return 30 if cyc >= utc(MEETINGS[meeting]["fast_from"]) else 60
++
++
++def load_records(meeting, start, end):
+     keys = claim_keys(meeting)
+     rows = []
+-    for venue, parse in (("kalshi", kalshi_levels), ("polymarket", pm_levels)):
++    for venue, parse in (("kalshi", kalshi_book), ("polymarket", pm_book)):
+         for f in sorted(DATA.glob(f"date=*/venue={venue}/{venue}-*.jsonl.gz")):
+             hour = dt.datetime.strptime(f.name.split("-")[1][:11], "%Y%m%dT%H").replace(tzinfo=dt.timezone.utc).timestamp()
+             if hour + 3600 <= start or hour >= end:
+                 continue
+             with gzip.open(f, "rt") as fh:
+-                for line in fh:
++                for line_no, line in enumerate(fh, 1):
+                     r = json.loads(line)
+                     b = keys.get((venue, r.get("key")))
+-                    if b is None:
++                    if b is None or not start <= r["cyc"] / 1000 < end:
+                         continue
+-                    cyc = r["cyc"] / 1000
+-                    if not start <= cyc < end:
+-                        continue
+-                    row = dict(cyc=cyc, venue=venue, bucket=b, t_req=r.get("t_req"), t_resp=r.get("t_resp"),
+-                               venue_ts=r.get("venue_ts"), cad=r.get("cad"), error=r.get("error"), bids=[], asks=[])
+-                    if r.get("book") is not None:
+-                        row["bids"], row["asks"] = parse(r["book"])
++                    row = dict(venue=venue, bucket=b, cyc=r["cyc"] / 1000, t_req=r.get("t_req"), t_resp=r.get("t_resp"),
++                               venue_ts=r.get("venue_ts"), path=str(f), line=line_no, raw=line.strip(), bids=None, asks=None,
++                               state="missing_book" if r.get("book") is None else None,
++                               min_order=(r.get("book") or {}).get("min_order_size"), tick=(r.get("book") or {}).get("tick_size"))
++                    if row["state"] is None:
++                        try:
++                            row["bids"], row["asks"] = parse(r["book"])
++                            row["state"] = classify(row["bids"], row["asks"])
++                        except BadBook:
++                            row["state"] = "malformed"
+                     rows.append(row)
+     d = pd.DataFrame(rows)
+-    if len(d):
+-        d = d.sort_values(["venue", "bucket", "cyc", "t_resp"]).drop_duplicates(["venue", "bucket", "cyc"], keep="last")
+-    return d
+-
+-
+-def valid(bids, asks):
+-    return bool(bids) and bool(asks) and 0 < bids[0][0] < asks[0][0] < 1
+-
+-
+-def pair(d):
+-    k = d[d.venue == "kalshi"].set_index(["bucket", "cyc"])
+-    p = d[d.venue == "polymarket"].set_index(["bucket", "cyc"])
+-    j = k.join(p, lsuffix="_k", rsuffix="_p", how="outer").reset_index()
+-    for v in ("k", "p"):
+-        j[f"valid_{v}"] = [isinstance(b, list) and isinstance(a, list) and valid(b, a) for b, a in zip(j[f"bids_{v}"], j[f"asks_{v}"])]
++    if not len(d):
++        return d
++    d = d.drop_duplicates("raw")                                   # identical duplicate records collapse
++    d = d.sort_values(["venue", "bucket", "cyc", "t_resp", "t_req", "path", "line"])
++    return d.drop_duplicates(["venue", "bucket", "cyc"], keep="first").drop(columns="raw")
++
++
++def pair(d, meeting, T, envelope=ENVELOPE_S, lag_screen=True):
++    """One row per scheduled bucket-tick with both venues' records and an exclusion reason (or 'valid')."""
++    k = d[d.venue == "kalshi"].set_index(["bucket", "cyc"]).add_suffix("_k")
++    p = d[d.venue == "polymarket"].set_index(["bucket", "cyc"]).add_suffix("_p")
++    j = k.join(p, how="outer").reset_index()
++    j["cad"] = [scheduled_cadence(meeting, c) for c in j.cyc]
++    reason = []
++    for r in j.itertuples():
++        if not isinstance(r.state_k, str) or not isinstance(r.state_p, str):
++            reason.append("missing_record")
++            continue
++        if r.state_k != "valid" or r.state_p != "valid":
++            reason.append(f"kalshi_{r.state_k}" if r.state_k != "valid" else f"polymarket_{r.state_p}")
++            continue
++        tq = [r.t_req_k / 1000, r.t_req_p / 1000]
++        ts = [r.t_resp_k / 1000, r.t_resp_p / 1000]
++        if min(tq) < r.cyc or max(ts) >= min(r.cyc + r.cad, T):
++            reason.append("outside_interval")
++        elif max(ts) - min(tq) > envelope:
++            reason.append("envelope")
++        elif lag_screen and (r.venue_ts_p is None or not PM_LAG[0] <= (r.t_resp_p - r.venue_ts_p) / 1000 <= PM_LAG[1]):
++            reason.append("pm_lag")
++        else:
++            reason.append("valid")
++    j["reason"] = reason
+     return j
+ 
+ 
+ # ----------------------------------------------------------------------------- margins
+-def pm_fee(p, on):
+-    return .05 * p * (1 - p) * on
+-
+-
+-def legs(row, direction):
+-    """Levels of the two legs, best first. A: buy PM YES at its asks, buy Kalshi NO at 1 - Kalshi YES bids.
+-    B: buy Kalshi YES at its asks, buy PM NO at 1 - PM YES bids. Returns (pm_levels, kalshi_levels, sign) where the
+-    gross margin per contract is sign * (kalshi_price - pm_price) in YES terms."""
++def purchase_legs(r, direction):
++    """Purchase levels (price, qty), cheapest first. A: Kalshi NO at 1 - YES bids, PM YES at asks.
++    B: Kalshi YES at asks, PM NO at 1 - PM YES bids. Quantities are unchanged by complementing."""
+     if direction == "A":
+-        return row.asks_p, row.bids_k, 1
+-    return row.bids_p, row.asks_k, -1
+-
+-
+-def top_margin(row, direction, c, pm_on, R):
+-    pm, k, s = legs(row, direction)
+-    p, q = pm[0][0], k[0][0]
+-    g = s * (q - p)
+-    kleg = 1 - q if direction == "A" else q                       # price of the Kalshi contract bought
+-    net = g - pm_fee(p, pm_on) - kalshi_fee(kleg, c) - R * (1 - g)
+-    return g, float(net), min(pm[0][1], k[0][1])
+-
+-
+-def depth(row, direction, pm_on, R, theta=THETA, cap=2_000_000):
+-    """Largest integer Q whose average net margin over the first Q contracts exceeds theta, walking both books level
+-    by level; the Kalshi fee is charged per Kalshi price level on the quantity taken there. 0 if no Q qualifies."""
+-    pm, k, s = legs(row, direction)
++        return [(1 - p, q) for p, q in r.bids_k], list(r.asks_p)
++    return list(r.asks_k), [(1 - p, q) for p, q in r.bids_p]
++
++
++def top_margins(k, pm, alpha, R):
++    pk, pp = k[0][0], pm[0][0]
++    gross = 1 - pk - pp
++    out = {"gross": gross, "top_qty_k": k[0][1], "top_qty_p": pm[0][1], "top_qty_min": min(k[0][1], pm[0][1])}
++    for c in CS:
++        out[f"net_c{c}"] = (gross - kalshi_fee(c, pk) / c - alpha * pp * (1 - pp) - R * (pk + pp)) if R is not None else np.nan
++    return out
++
++
++def depth(k, pm, alpha, R, theta=THETA):
++    """Largest integer Q with M(Q) > theta (M of Amendment 2), searching every integer total within recorded depth.
++    Kalshi fees are rounded once per distinct consumed price, partial levels included. Returns 0 if none qualifies."""
++    if R is None:
++        return None
+     i = j = 0
+-    used_pm = used_k = 0.0
+-    q_done, gross_sum, pmfee_sum, cap_sum, kfee_prev = 0.0, 0.0, 0.0, 0.0, 0.0
++    used_k = used_p = 0.0
++    q0 = lk = lp = fk_done = pf = 0.0
+     best = 0
+-    while i < len(pm) and j < len(k) and q_done < cap:
+-        p, ps = pm[i]
+-        kp, ks = k[j]
+-        x = min(ps - used_pm, ks - used_k)
+-        g = s * (kp - p)
+-        kleg = 1 - kp if direction == "A" else kp
+-        qs = np.arange(np.floor(q_done) + 1, np.floor(q_done + x + EPS) + 1)  # integer Q inside this chunk
+-        if len(qs):
+-            dq = qs - q_done
+-            num = (gross_sum + g * dq - pmfee_sum - pm_fee(p, pm_on) * dq - R * (cap_sum + (1 - g) * dq)
+-                   - kfee_prev - np.ceil(7 * (used_k + dq) * kleg * (1 - kleg) - EPS) / 100)
+-            ok = np.nonzero(num / qs > theta + EPS)[0]
+-            if len(ok):
+-                best = int(qs[ok[-1]])
+-        gross_sum += g * x
+-        pmfee_sum += pm_fee(p, pm_on) * x
+-        cap_sum += (1 - g) * x
+-        used_pm += x
++    while i < len(k) and j < len(pm):
++        pk, qk = k[i]
++        pp, qp = pm[j]
++        x = min(qk - used_k, qp - used_p)
++        s = 1 - pk - pp - alpha * pp * (1 - pp) - R * (pk + pp)        # per-contract numerator before the Kalshi fee
++        a = q0 - lk - lp - fk_done - alpha * pf - R * (lk + lp) - theta * q0
++        m = s - theta
++        c = 7 * pk * (1 - pk)                                       # unrounded Kalshi fee, cents per contract
++        n0 = used_k
++        lo, hi = math.floor(q0) + 1, math.floor(q0 + x + EPS)       # integer totals inside this chunk
++
++        def h(Q):
++            dq = Q - q0
++            return a + m * dq - np.ceil(c * (n0 + dq) - EPS) / 100
++
++        if hi >= lo:
++            slope = m - c / 100                                     # slope of the upper bound u(dq) = a - c n0/100 + slope dq
++            u0 = a - c * n0 / 100
++            if slope >= 0:
++                cand = np.arange(max(lo, hi - int(min(hi - lo, 0.01 / max(slope, 1e-15)) + 2)), hi + 1, dtype=float)
++            else:
++                d_u = u0 / (-slope)                                 # u > 0 only for dq < d_u
++                d_l = (u0 - 0.01) / (-slope)                        # u > 0.01, hence h > 0, for dq < d_l
++                if math.floor(q0 + d_l) - 1 >= hi:                  # the whole chunk is inside the sure region
++                    cand = np.array([float(hi)])
++                else:
++                    q_hi = min(hi, math.floor(q0 + d_u + 1))
++                    q_lo = max(lo, math.floor(q0 + d_l) - 1)
++                    cand = np.arange(q_lo, q_hi + 1, dtype=float) if q_hi >= q_lo else np.array([])
++                    if q_lo - 1 >= lo and h(q_lo - 1) > EPS:
++                        best = max(best, q_lo - 1)
++            if len(cand):
++                ok = cand[h(cand) > EPS]
++                if len(ok):
++                    best = max(best, int(ok.max()))
++        lk += pk * x
++        lp += pp * x
++        pf += pp * (1 - pp) * x
+         used_k += x
+-        q_done += x
+-        if used_k >= ks - EPS:                                      # Kalshi level exhausted: its fee is final
+-            kfee_prev += np.ceil(7 * ks * kleg * (1 - kleg) - EPS) / 100
+-            j, used_k = j + 1, 0.0
+-        if used_pm >= ps - EPS:
+-            i, used_pm = i + 1, 0.0
++        used_p += x
++        q0 += x
++        if used_k >= qk - EPS:
++            fk_done += kalshi_fee(qk, pk)
++            i, used_k = i + 1, 0.0
++        if used_p >= qp - EPS:
++            j, used_p = j + 1, 0.0
+     return best
+ 
+ 
+-def runs(df):
+-    """Runs of consecutive snapshots with flag True per bucket and direction. df holds every valid paired snapshot with
+-    its cadence in seconds; a snapshot that is missing, invalid or unflagged ends a run."""
++def depth_bruteforce(k, pm, alpha, R, theta=THETA):
++    """Reference implementation for tests: evaluate M(Q) at every integer Q."""
++    total = int(math.floor(min(sum(q for _, q in k), sum(q for _, q in pm)) + EPS))
++    best = 0
++    for Q in range(1, total + 1):
++        cost, fee_k, fee_p = 0.0, 0.0, 0.0
++        for levels, is_k in ((k, True), (pm, False)):
++            left = Q
++            for p, q in levels:
++                take = min(q, left)
++                if take <= 0:
++                    break
++                cost += p * take
++                fee_k += kalshi_fee(take, p) if is_k else 0
++                fee_p += 0 if is_k else alpha * take * p * (1 - p)
++                left -= take
++        if (Q - cost - fee_k - fee_p - R * cost) / Q > theta + EPS:
++            best = Q
++    return best
++
++
++def margins(j, R_of, walk=True):
++    rows = []
++    for r in j[j.reason == "valid"].itertuples():
++        R = R_of(r.bucket, max(r.t_resp_k, r.t_resp_p) / 1000)
++        for direction in ("A", "B"):
++            k, pm = purchase_legs(r, direction)
++            for alpha in ALPHAS:
++                row = dict(cyc=r.cyc, bucket=r.bucket, cad=r.cad, direction=direction, alpha=alpha, R=R,
++                           mid_k=(r.bids_k[0][0] + r.asks_k[0][0]) / 2, mid_p=(r.bids_p[0][0] + r.asks_p[0][0]) / 2,
++                           spread_k=r.asks_k[0][0] - r.bids_k[0][0], spread_p=r.asks_p[0][0] - r.bids_p[0][0])
++                row.update(top_margins(k, pm, alpha, R))
++                row["depth"] = depth(k, pm, alpha, R) if walk else None
++                rows.append(row)
++    return pd.DataFrame(rows)
++
++
++def runs(df, flag, keys=("bucket", "direction", "alpha"), cad_of=None):
++    """Maximal sequences of flagged observations at adjacent scheduled ticks; df holds every valid observation."""
+     out = []
+-    for (b, dirn), g in df.sort_values("cyc").groupby(["bucket", "direction"]):
++    for key, g in df.sort_values("cyc").groupby(list(keys)):
+         start = last = None
+-        for t, f, cad in zip(g.cyc, g.flag, g.cad):
++        n = 0
++        for t, f, cad in zip(g.cyc, g[flag], g.cad):
+             if start is not None and (not f or abs(t - last - last_cad) > 1):
+-                out.append(dict(bucket=b, direction=dirn, start=start, end=last, minutes=(last - start + last_cad) / 60))
++                out.append(dict(zip(keys, key), start=start, end=last, n=n, span_min=(last - start) / 60))
+                 start = None
+             if f:
+-                start = t if start is None else start
+-                last, last_cad = t, cad
++                if start is None:
++                    start, n = t, 0
++                last, last_cad, n = t, cad, n + 1
+         if start is not None:
+-            out.append(dict(bucket=b, direction=dirn, start=start, end=last, minutes=(last - start + last_cad) / 60))
+-    return pd.DataFrame(out, columns=["bucket", "direction", "start", "end", "minutes"])
+-
+-
+-def cadence_for(meeting):
+-    st = utc(MEETINGS[meeting]["statement"])
+-    return lambda t: 30 if st - 7200 <= t < st + 4 * 3600 else 60
+-
+-
+-def p2(j, R_of_t, fee_cases=FEE_CASES):
+-    both = j[j.valid_k & j.valid_p]
+-    rows = []
+-    for r in both.itertuples():
+-        R = R_of_t(r.cyc)
+-        for dirn in ("A", "B"):
+-            for c, pm_on in fee_cases:
+-                g, net, top_q = top_margin(r, dirn, c, pm_on, R)
+-                rows.append(dict(cyc=r.cyc, bucket=r.bucket, direction=dirn, C=c, pm_fee=pm_on, gross=g, net=net, top_qty=top_q,
+-                                 depth=depth(r, dirn, pm_on, R) if (c == 100 and net > THETA + EPS) else 0))
+-    return pd.DataFrame(rows)
++            out.append(dict(zip(keys, key), start=start, end=last, n=n, span_min=(last - start) / 60))
++    return pd.DataFrame(out)
++
++
++# ----------------------------------------------------------------------------- carry inputs
++def carry_function():
++    """R(bucket, t) from settlement.json and the EFFR series; None when an input is missing (net becomes NA)."""
++    sp, ef = OUT / "settlement.json", OUT / "effr_daily.csv"
++    if not sp.exists() or not ef.exists():
++        return lambda b, t: None
++    S = json.loads(sp.read_text())
++    e = pd.read_csv(ef).sort_values("day_ts")
++    days, rate = e.day_ts.to_numpy(float), e.rate.to_numpy(float) / 100
++
++    def R(b, t):
++        s = S.get(b)
++        if s is None or s < t or t < days[0] or s > days[-1] + 86400:
++            return None
++        grid = np.arange(math.floor(t / 86400) * 86400, s, 86400)
++        total = 0.0
++        for d0 in grid:
++            lo, hi = max(t, d0), min(s, d0 + 86400)
++            idx = np.searchsorted(days, d0, side="right") - 1          # last published value at or before the day
++            total += rate[idx] * (hi - lo) / (365 * 86400)
++        return total
++    return R
+ 
+ 
+ # ----------------------------------------------------------------------------- modes
+-def coverage(j):
+-    g = j.groupby("bucket")
+-    return pd.DataFrame({"ticks": g.size(), "kalshi_rec": g.bids_k.apply(lambda s: s.notna().sum()),
+-                         "pm_rec": g.bids_p.apply(lambda s: s.notna().sum()), "kalshi_valid": g.valid_k.sum(),
+-                         "pm_valid": g.valid_p.sum(), "both_valid": g.apply(lambda x: int((x.valid_k & x.valid_p).sum()))})
++def availability(j):
++    return j.groupby(["bucket", "reason"]).size().unstack(fill_value=0)
+ 
+ 
+ def main():
+     ap = argparse.ArgumentParser()
+     ap.add_argument("mode", choices=["quality", "dryrun", "final"])
+-    ap.add_argument("--meeting", default="2026-10-28")
+     a = ap.parse_args()
+-    meeting = a.meeting if a.mode != "dryrun" or a.meeting != "2026-10-28" else "2026-12-09"
+-    st = utc(MEETINGS[meeting]["statement"])
+-    start, end = (st - 7 * 86400, st) if a.mode != "dryrun" else (utc("2026-10-21T00:00:00Z"), time.time())
+-    j = pair(load_books(meeting, start, end))
++    meeting = "2026-12-09" if a.mode == "dryrun" else "2026-10-28"
++    T = utc(MEETINGS[meeting]["statement"])
++    if a.mode == "dryrun":
++        start, end = utc("2026-10-21T00:00:00Z"), min(time.time(), T)
++    else:
++        start, end = T - 7 * 86400, T
++    j = pair(load_records(meeting, start, end), meeting, T)
+     if a.mode == "quality":
+-        print(f"{meeting} books {pd.Timestamp(start, unit='s')} -> {pd.Timestamp(min(end, time.time()), unit='s')} UTC")
+-        print(coverage(j).to_string())
++        print(f"{meeting}: scheduled bucket-ticks by exclusion reason, {pd.Timestamp(start, unit='s')} -> {pd.Timestamp(min(end, time.time()), unit='s')} UTC")
++        print(availability(j).to_string())
+         return 0
+     if a.mode == "dryrun":
+-        res = p2(j, lambda t: 0.0)
+-        tops = res[(res.C == 100) & (res.pm_fee == 0)].pivot_table(index=["cyc", "bucket"], columns="direction", values="gross")
++        m = margins(j, lambda b, t: 0.0)
++        top = m[m.alpha == 0].pivot_table(index=["cyc", "bucket"], columns="direction", values="gross")
++        sub = m.sample(min(len(m), 40), random_state=2) if len(m) else m
+         checks = {
+-            "paired valid snapshots": int((j.valid_k & j.valid_p).sum()),
+-            "gross_A + gross_B < 0 on every snapshot (two spreads)": bool((tops.A + tops.B < 0).all()),
+-            "net <= gross in every fee case": bool((res.net <= res.gross + EPS).all()),
+-            "depth >= 0 and 0 whenever top net <= 1c": bool((res.depth >= 0).all() and (res[res.net <= THETA + EPS].depth == 0).all()),
+-            "C=1 net <= C=100 net + 1c": bool((res[res.C == 1].net.values <= res[res.C == 100].net.values + .01 + EPS).all()),
++            "valid pairs": int((j.reason == "valid").sum()),
++            "gross_A + gross_B = -(spread_K + spread_P)": bool(np.allclose(top.A + top.B, -(m[m.alpha == 0].groupby(["cyc", "bucket"]).first()[["spread_k", "spread_p"]].sum(axis=1)).values)),
++            "net <= gross": bool((m.net_c100 <= m.gross + EPS).all() and (m.net_c1 <= m.gross + EPS).all()),
++            "depth matches brute force on a sample": all(
++                depth(*purchase_legs(r, r.direction), r.alpha, 0.0) == depth_bruteforce(*purchase_legs(r, r.direction), r.alpha, 0.0)
++                for r in j[j.reason == "valid"].merge(sub[["cyc", "bucket", "direction", "alpha"]], on=["cyc", "bucket"]).itertuples()
++                if sum(q for _, q in purchase_legs(r, r.direction)[0]) < 20000),
+         }
+-        for k, v in checks.items():
+-            print(f"{k}: {v}")
+-        return 0 if all(v for k, v in checks.items() if isinstance(v, bool)) else 1
+-    if time.time() < st:
++        for k_, v in checks.items():
++            print(f"{k_}: {v}")
++        return 0 if all(v for v in checks.values() if isinstance(v, bool)) else 1
++    if time.time() < T:
+         print("final mode runs only after the statement", file=sys.stderr)
+         return 2
+-    raise SystemExit("final mode: carry inputs (EFFR to the settlement proxy) and P3 join are added after the decision")
++    OUT.mkdir(exist_ok=True)
++    freeze = json.loads((HERE / "PREREG.freeze_A2.json").read_text())
++    F = utc(freeze["frozen_at_utc"])
++    R_of = carry_function()
++    results = {}
++    for env in (ENVELOPE_S,) + ENVELOPE_SENS:
++        for lag in (True, False):
++            jj = pair(load_records(meeting, start, end), meeting, T, envelope=env, lag_screen=lag)
++            jj.drop(columns=[c for c in jj.columns if c.startswith(("bids", "asks"))]).to_csv(OUT / f"pairs_env{env}_lag{int(lag)}.csv.gz", index=False)
++            mm = margins(jj, R_of, walk=(env == ENVELOPE_S and lag))
++            mm.to_csv(OUT / f"margins_env{env}_lag{int(lag)}.csv.gz", index=False)
++            results[(env, lag)] = mm
++    m = results[(ENVELOPE_S, True)]
++    for name, lo in (("primary", max(F, utc("2026-10-22T00:00:00Z"))), ("from_22oct", utc("2026-10-22T00:00:00Z")), ("full_week", T - 7 * 86400)):
++        w = m[m.cyc >= lo]
++        w.assign(window=name).to_csv(OUT / f"margins_{name}.csv.gz", index=False)
++    for flag in ("net_c100", "net_c1"):
++        mm = m.assign(pos=m[flag] > 0, hit=m[flag] > THETA + EPS)
++        runs(mm, "pos").to_csv(OUT / f"runs_{flag}_positive.csv", index=False)
++        runs(mm, "hit").to_csv(OUT / f"runs_{flag}_above1c.csv", index=False)
++    print("final outputs written to", OUT, "- summary tables are built by the reporting step")
++    return 0
+ 
+ 
+ if __name__ == "__main__":
+--- a/test_prospective.py
++++ b/test_prospective.py
+@@ -1,6 +1,7 @@
+-"""Hand-computed checks for prospective.py on synthetic books.
++"""Checks for prospective.py on synthetic books (Amendment 2 definitions).
+ Run from this folder: uv run --no-project --with pandas --with numpy --with pytest python3 -m pytest -q test_prospective.py
+ """
++import random
+ from types import SimpleNamespace
+ 
+ import pandas as pd
+@@ -9,54 +10,90 @@
+ import prospective as P
+ 
+ 
+-def book(kb, ka, pb, pa):
+-    return SimpleNamespace(bids_k=kb, asks_k=ka, bids_p=pb, asks_p=pa)
++def test_side_aggregates_drops_zero_and_rejects_bad_levels():
++    agg = P.side([["0.60", "5"], ["0.60", "7"], ["0.59", "0"]])
++    assert agg == {P.Decimal("0.60"): P.Decimal("12")}
++    with pytest.raises(P.BadBook):
++        P.side([["1.2", "3"]])
++    with pytest.raises(P.BadBook):
++        P.side([["0.5", "-1"]])
++    with pytest.raises(P.BadBook):
++        P.side([["nan", "1"]])
+ 
+ 
+-# Kalshi YES 0.60 bid x100, YES ask 0.62 x50 (NO bid 0.38); Polymarket YES 0.55 bid x10, 0.57 ask x200.
+-B = book([(0.60, 100)], [(0.62, 50)], [(0.55, 10)], [(0.57, 200)])
++def test_kalshi_no_bids_become_yes_asks_and_classification():
++    bids, asks = P.kalshi_book({"orderbook_fp": {"yes_dollars": [["0.59", "5"], ["0.60", "100"]], "no_dollars": [["0.38", "50"], ["0.37", "9"]]}})
++    assert bids[0] == (0.60, 100.0) and asks[0] == pytest.approx((0.62, 50.0)) and asks[1] == pytest.approx((0.63, 9.0))
++    assert P.classify(bids, asks) == "valid"
++    assert P.classify([], asks) == "one_sided" and P.classify([], []) == "empty"
++    assert P.classify([(0.6, 1)], [(0.6, 1)]) == "locked" and P.classify([(0.61, 1)], [(0.6, 1)]) == "crossed"
+ 
+ 
+-def test_kalshi_levels_convert_no_bids_to_yes_asks():
+-    bids, asks = P.kalshi_levels({"orderbook_fp": {"yes_dollars": [["0.59", "5"], ["0.60", "100"]], "no_dollars": [["0.38", "50"], ["0.37", "9"]]}})
+-    assert bids[0] == (0.60, 100.0) and asks[0] == (0.62, 50.0) and asks[1] == (0.63, 9.0)
++B = SimpleNamespace(bids_k=[(0.60, 100)], asks_k=[(0.62, 50)], bids_p=[(0.55, 10)], asks_p=[(0.57, 200)])
+ 
+ 
+-def test_gross_directions_sum_to_minus_two_spreads():
+-    ga, _, _ = P.top_margin(B, "A", 100, 0, 0.0)
+-    gb, _, _ = P.top_margin(B, "B", 100, 0, 0.0)
+-    assert ga == pytest.approx(0.03) and gb == pytest.approx(-0.07) and ga + gb == pytest.approx(-0.04)
++def test_directions_and_spread_identity():
++    ka, pa = P.purchase_legs(B, "A")
++    kb, pb = P.purchase_legs(B, "B")
++    ga = P.top_margins(ka, pa, 0, 0.0)["gross"]
++    gb = P.top_margins(kb, pb, 0, 0.0)["gross"]
++    assert ga == pytest.approx(0.60 - 0.57) and gb == pytest.approx(0.55 - 0.62)
++    assert ga + gb == pytest.approx(-(0.02 + 0.02))
+ 
+ 
+-def test_top_net_fees_and_carry():
+-    # Kalshi leg buys NO at 0.40: fee ceil(7*100*0.24)=168 cents per 100 -> 0.0168; PM fee 0.05*0.57*0.43; carry R(1-g)
+-    _, net, q = P.top_margin(B, "A", 100, 1, 0.001)
+-    assert net == pytest.approx(0.03 - 0.0168 - 0.05 * 0.57 * 0.43 - 0.001 * 0.97)
+-    assert q == 100
+-    _, net1, _ = P.top_margin(B, "A", 1, 0, 0.0)
+-    assert net1 == pytest.approx(0.03 - 0.02)
++def test_top_net_and_na_without_carry():
++    k, pm = P.purchase_legs(B, "A")                              # Kalshi NO at 0.40, PM YES at 0.57
++    t = P.top_margins(k, pm, 0.05, 0.001)
++    assert t["net_c100"] == pytest.approx(0.03 - 1.68 / 100 - 0.05 * 0.57 * 0.43 - 0.001 * 0.97)
++    assert t["net_c1"] == pytest.approx(0.03 - 0.02 - 0.05 * 0.57 * 0.43 - 0.001 * 0.97)
++    assert pd.isna(P.top_margins(k, pm, 0, None)["net_c100"])
++    assert P.depth(k, pm, 0, None) is None
+ 
+ 
+-def test_depth_largest_q_with_average_above_theta():
+-    # avg(Q) = 0.03 - ceil(1.68 Q)/100/Q: Q=1 -> 0.01 (not above), Q=2 -> 0.03-0.04/2=0.01, Q=3 -> 0.03-0.06/3=0.01,
+-    # Q=5 -> 0.03 - 0.09/5 = 0.012 > 0.01; the average tends to 0.0132, so every Q up to the Kalshi depth of 100 qualifies.
+-    assert P.depth(B, "A", 0, 0.0) == 100
+-    # with the PM fee (0.012255 per share) the average never exceeds one cent
+-    assert P.depth(B, "A", 1, 0.0) == 0
++def test_depth_hand_case():
++    k, pm = P.purchase_legs(B, "A")
++    # M(Q) = 1 - (0.97 Q + ceil(1.68 Q)/100)/Q: Q = 1, 2, 3 give exactly 1 cent (not above); Q = 100 gives 1.32 cents.
++    assert P.depth(k, pm, 0, 0.0) == 100
++    assert P.depth(k, pm, 0.05, 0.0) == 0
+ 
+ 
+-def test_depth_stops_where_a_worse_level_pulls_the_average_down():
+-    b = book([(0.60, 10), (0.58, 1000)], [(0.62, 5)], [(0.55, 1)], [(0.57, 2000)])
+-    # first 10 contracts gross 3c, then 1c gross; average falls below 1c net once enough 1c contracts are added
+-    q = P.depth(b, "A", 0, 0.0)
+-    assert 10 <= q < 1010
+-    avg = lambda Q: (0.03 * 10 + 0.01 * (Q - 10) - 0.17 - P.np.ceil(7 * (Q - 10) * 0.42 * 0.58 - 1e-12) / 100) / Q
+-    assert avg(q) > 0.01 and all(avg(Q) <= 0.01 + 1e-12 for Q in range(q + 1, 1011))
++@pytest.mark.parametrize("seed", range(60))
++def test_depth_matches_bruteforce(seed):
++    rnd = random.Random(seed)
++    def levels(base, step):
++        out, p = [], base
++        for _ in range(rnd.randint(1, 4)):
++            out.append((round(p, 3), rnd.choice([0.5, 1, 3, 7.5, 20, 60, 150])))
++            p += step * rnd.choice([0.001, 0.01, 0.02])
++        return out
++    pk = rnd.uniform(0.05, 0.9)
++    k = levels(pk, 1)
++    pm = levels(max(0.01, 1 - pk - rnd.uniform(-0.01, 0.06)), 1)
++    alpha, R = rnd.choice([0, 0.05]), rnd.choice([0, 0.0005])
++    assert P.depth(k, pm, alpha, R) == P.depth_bruteforce(k, pm, alpha, R)
+ 
+ 
+-def test_runs_break_on_gaps_and_unflagged():
+-    df = pd.DataFrame(dict(bucket="hold", direction="A", cyc=[0, 60, 120, 240, 300, 360], flag=[1, 1, 0, 1, 1, 1], cad=60))
+-    r = P.runs(df)
+-    assert list(r.minutes) == [2.0, 3.0]
+-    gap = pd.DataFrame(dict(bucket="hold", direction="A", cyc=[0, 60, 180], flag=[1, 1, 1], cad=60))
+-    assert list(P.runs(gap).minutes) == [2.0, 1.0]
++def test_runs_adjacent_ticks_and_breaks():
++    df = pd.DataFrame(dict(bucket="hold", direction="A", alpha=0.0, cyc=[0, 60, 120, 240, 300, 360], cad=60,
++                           hit=[True, True, False, True, True, True]))
++    r = P.runs(df, "hit")
++    assert list(r.n) == [2, 3] and list(r.span_min) == [1.0, 2.0]
++    gap = pd.DataFrame(dict(bucket="hold", direction="A", alpha=0.0, cyc=[0, 60, 180], cad=60, hit=[True] * 3))
++    assert list(P.runs(gap, "hit").n) == [2, 1]
++    fast = pd.DataFrame(dict(bucket="hold", direction="A", alpha=0.0, cyc=[0, 30, 60], cad=30, hit=[True] * 3))
++    assert list(P.runs(fast, "hit").n) == [3]
++
++
++def test_pairing_envelope_and_lag():
++    base = dict(bucket="hold", cyc=1000.0, path="x", line=1, bids=[(0.5, 1)], asks=[(0.52, 1)], state="valid", min_order=None, tick=None)
++    d = pd.DataFrame([dict(base, venue="kalshi", t_req=1000_100, t_resp=1000_400, venue_ts=None),
++                      dict(base, venue="polymarket", t_req=1000_200, t_resp=1000_600, venue_ts=1000_590)])
++    j = P.pair(d, "2026-10-28", T=1e12)
++    assert j.reason.iloc[0] == "valid"
++    d2 = d.copy()
++    d2.loc[1, "t_resp"] = 1006_500                                 # envelope 6.4 s
++    assert P.pair(d2, "2026-10-28", T=1e12).reason.iloc[0] == "envelope"
++    d3 = d.copy()
++    d3.loc[1, "venue_ts"] = 900_000                                # PM lag 100.6 s
++    assert P.pair(d3, "2026-10-28", T=1e12).reason.iloc[0] == "pm_lag"
++    assert P.pair(d3, "2026-10-28", T=1e12, lag_screen=False).reason.iloc[0] == "valid"

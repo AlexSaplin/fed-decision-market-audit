@@ -1,0 +1,111 @@
+[
+  {
+    "date": "2025-01-29",
+    "kalshi_event": "KXFEDDECISION-25JAN",
+    "pm_slug": "fed-interest-rates-january-2025",
+    "decision_ts": 1738177200,
+    "completed": true
+  },
+  {
+    "date": "2025-03-19",
+    "kalshi_event": "KXFEDDECISION-25MAR",
+    "pm_slug": "fed-decision-in-march",
+    "decision_ts": 1742407200,
+    "completed": true
+  },
+  {
+    "date": "2025-05-07",
+    "kalshi_event": "KXFEDDECISION-25MAY",
+    "pm_slug": "fed-decision-in-may-2025",
+    "decision_ts": 1746640800,
+    "completed": true
+  },
+  {
+    "date": "2025-06-18",
+    "kalshi_event": "KXFEDDECISION-25JUN",
+    "pm_slug": "fed-decision-in-june",
+    "decision_ts": 1750269600,
+    "completed": true
+  },
+  {
+    "date": "2025-07-30",
+    "kalshi_event": "KXFEDDECISION-25JUL",
+    "pm_slug": "fed-decision-in-july",
+    "decision_ts": 1753898400,
+    "completed": true
+  },
+  {
+    "date": "2025-09-17",
+    "kalshi_event": "KXFEDDECISION-25SEP",
+    "pm_slug": "fed-decision-in-september",
+    "decision_ts": 1758132000,
+    "completed": true
+  },
+  {
+    "date": "2025-10-29",
+    "kalshi_event": "KXFEDDECISION-25OCT",
+    "pm_slug": "fed-decision-in-october",
+    "decision_ts": 1761760800,
+    "completed": true
+  },
+  {
+    "date": "2025-12-10",
+    "kalshi_event": "KXFEDDECISION-25DEC",
+    "pm_slug": "fed-decision-in-december",
+    "decision_ts": 1765393200,
+    "completed": true
+  },
+  {
+    "date": "2026-01-28",
+    "kalshi_event": "KXFEDDECISION-26JAN",
+    "pm_slug": "fed-decision-in-january",
+    "decision_ts": 1769626800,
+    "completed": true
+  },
+  {
+    "date": "2026-03-18",
+    "kalshi_event": "KXFEDDECISION-26MAR",
+    "pm_slug": "fed-decision-in-march-885",
+    "decision_ts": 1773856800,
+    "completed": true
+  },
+  {
+    "date": "2026-04-29",
+    "kalshi_event": "KXFEDDECISION-26APR",
+    "pm_slug": "fed-decision-in-april",
+    "decision_ts": 1777485600,
+    "completed": true
+  },
+  {
+    "date": "2026-06-17",
+    "kalshi_event": "KXFEDDECISION-26JUN",
+    "pm_slug": "fed-decision-in-june-825",
+    "decision_ts": 1781719200,
+    "completed": true
+  },
+  {
+    "date": "2026-07-29",
+    "kalshi_event": "KXFEDDECISION-26JUL",
+    "pm_slug": "fed-decision-in-july-181",
+    "decision_ts": 1785348000,
+    "completed": true
+  },
+  {
+    "date": "2026-09-16",
+    "kalshi_event": "KXFEDDECISION-26SEP",
+    "pm_slug": "fed-decision-in-september-762",
+    "decision_ts": 1789581600,
+    "completed": true
+  },
+  {
+    "date": "2026-10-28",
+    "kalshi_event": "KXFEDDECISION-26OCT",
+    "pm_slug": "fed-decision-in-october-20260617190323537",
+    "hl_questions": [
+      289,
+      331
+    ],
+    "decision_ts": 1793210400,
+    "completed": false
+  }
+]
