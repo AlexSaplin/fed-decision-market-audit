@@ -2,6 +2,14 @@
 
 This repository accompanies *Measuring Cross-Venue Price Gaps in Fed-Decision Markets*. It covers fourteen historical FOMC decisions and an October 2026 prospective observation. The empirical unit varies by analysis. A gap between recorded prices does not establish a realised trade.
 
+## December faculty edition · v1.1.0
+
+This release adds [second-round calculations](revision/work/round2) for the shortened paper. The original [contract map](revision/supplement/contracts.csv), [post-freeze patch](revision/supplement/post-freeze.patch) and historical protocol remain unchanged. The [clock note](revision/supplement/clock-note.md) identifies the external review.
+
+* Tables 2, S3 and S13 use 107/3,256 early and 4/978 late when every leg requires a fill within 60 seconds. The source and regression script recomputes matched-source counts, meeting resampling, activity composition, sign flips, CR1 and CR2 standard errors and Satterthwaite degrees of freedom. The aligned CR2 standard errors are 3.08 points overall and 0.80 without May. These are exploratory checks.
+* Table 3 and Appendix F compare floating-point and decimal thresholds. At one cent plus one microdollar, 3,509 gross observations remain, with net counts of 847 and 492 for 100 contracts. The program also checks the lag and tail filters.
+* The harmonised map has 41 completed pairs plus three October pairs. The separate October screen includes two additional hike sizes. The October file contains timestamps from the later extract. The capacity file contains daily counts of qualifying Kalshi–Hyperliquid crossings and how many showed 100 units on both sides. The check recomputes crossings from quote records and reconciles the daily counts. Only the aggregate capacity counts are distributed, so independent reconstruction of displayed quantities needs the original books.
+
 ## Reproduction
 
 From the repository root on a machine with Python 3 and uv, the following command verifies the manifest, restores the analysis inputs into a temporary directory, runs the checks and records output in verification.log. The first run may download the pinned Python and numerical packages. It makes no requests to trading venues and requires no account.
